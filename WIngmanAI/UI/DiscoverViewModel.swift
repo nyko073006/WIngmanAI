@@ -273,7 +273,7 @@ final class DiscoverViewModel: ObservableObject {
         }
     }
 
-    func swipe(myUserId: UUID, isLike: Bool) async {
+    func swipe(myUserId: UUID, isLike: Bool, isSuperLike: Bool = false) async {
         guard !isSwiping else { return }
         guard let target = profiles.first else { return }
 
@@ -306,8 +306,24 @@ final class DiscoverViewModel: ObservableObject {
         do {
             try await swipeService.upsertSwipe(swiperId: myUserId, targetId: target.id, isLike: isLike)
 
+            // Analytics: swipe_like / swipe_nope
+            let swipeEvent: AnalyticsEvent = isLike ? .swipeLike : .swipeNope
+            AnalyticsService.shared.track(swipeEvent, properties: [
+                "is_superlike": isSuperLike ? "true" : "false"
+            ])
+
+            // Analytics: superlike_sent
+            if isLike && isSuperLike {
+                AnalyticsService.shared.track(.superlikeSent)
+            }
+
             if isLike {
                 if let matchId = await matchIdIfExists(myUserId: myUserId, otherUserId: target.id) {
+                    // Analytics: match_created
+                    AnalyticsService.shared.track(.matchCreated, properties: [
+                        "match_id": matchId.uuidString
+                    ])
+
                     matchedMatchId = matchId
                     matchedUser = target
                     matchedUserPhotoUrl = targetPhotoUrl

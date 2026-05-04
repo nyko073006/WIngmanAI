@@ -25,7 +25,12 @@ final class ChatViewModel: ObservableObject {
         let senderId: UUID
         let text: String
         let createdAt: Date
+        var deletedAt: Date? = nil
+        var deletedSilent: Bool = false
+        var readAt: Date? = nil
         var status: SendStatus = .sent
+
+        var isDeleted: Bool { deletedAt != nil }
     }
 
     @Published var isLoading: Bool = false
@@ -40,6 +45,26 @@ final class ChatViewModel: ObservableObject {
     @Published var otherLastSeenAt: Date? = nil
     @Published var wingmanResponse: WingmanRouterResponse? = nil
     @Published var isLoadingWingSuggestions: Bool = false
+    @Published var wingmanError: String? = nil
+
+    // MARK: - Reactions
+    // [messageId: [emoji: count]]  — derived from reactionRows
+    @Published var reactions: [UUID: [String: Int]] = [:]
+    // Which emoji did the current user react with per message
+    @Published var myReactions: [UUID: String] = [:]
+
+    private struct ReactionRow: Decodable {
+        let id: UUID
+        let message_id: UUID
+        let user_id: UUID
+        let emoji: String
+    }
+
+    /// True when a date was previously detected for this match and enough time has passed → auto-open debrief
+    @Published var pendingDebrief: Bool = false
+    @Published var matchProfile: WingmanMatchProfile? = nil
+    /// Set by external callers (push tap) to force the debrief open
+    var forcedDebriefMatchId: UUID? = nil
 
     var wingSuggestions: [String] {
         wingmanResponse?.variants?.map { $0.text } ?? []
@@ -53,6 +78,9 @@ final class ChatViewModel: ObservableObject {
         let text: String
         let created_at: Date
         let match_id: UUID
+        let deleted_at: Date?
+        let deleted_silent: Bool?
+        let read_at: Date?
     }
 
     private struct MessageInsert: Encodable {
@@ -69,6 +97,7 @@ final class ChatViewModel: ObservableObject {
 
     // MARK: - Step 4 Read receipts (DB)
     private var myUserId: UUID?
+    private var otherName: String = ""
 
     // MARK: - Offline Queue
 
@@ -236,7 +265,7 @@ final class ChatViewModel: ObservableObject {
             let payload: [String: String] = [
                 "match_id": matchId.uuidString,
                 "user_id": uid.uuidString,
-                "last_seen_at": ISO8601DateFormatter().string(from: Date())
+                "last_seen_at": Formatter.iso8601.string(from: Date())
             ]
             
             _ = try await client
@@ -251,19 +280,142 @@ final class ChatViewModel: ObservableObject {
         }
     }
 
+    /// Stamps `read_at` on all received messages that haven't been read yet,
+    /// and updates the local model so the sender sees "Gelesen" immediately.
+    func markMessagesRead(matchId: UUID) async {
+        guard let myId = myUserId else { return }
+        let unread = messages.filter { $0.senderId != myId && $0.readAt == nil && !$0.isDeleted }
+        guard !unread.isEmpty else { return }
+
+        let now = Date()
+        let isoStr = Formatter.iso8601.string(from: now)
+        let ids = unread.map { $0.id.uuidString }
+
+        // Optimistic local update
+        for i in messages.indices where messages[i].senderId != myId && messages[i].readAt == nil {
+            messages[i].readAt = now
+        }
+
+        // Persist to DB (best-effort)
+        _ = try? await client
+            .from("messages")
+            .update(["read_at": isoStr])
+            .in("id", values: ids)
+            .execute()
+    }
+
+    // MARK: - Reaction helpers
+
+    func loadReactions(matchId: UUID) async {
+        guard let myId = myUserId else { return }
+        struct Row: Decodable { let message_id: UUID; let user_id: UUID; let emoji: String }
+        guard let rows: [Row] = try? await client
+            .from("message_reactions")
+            .select("message_id,user_id,emoji")
+            .in("message_id", values: messages.map { $0.id.uuidString })
+            .execute()
+            .value
+        else { return }
+
+        var newReactions: [UUID: [String: Int]] = [:]
+        var newMine: [UUID: String] = [:]
+        for row in rows {
+            newReactions[row.message_id, default: [:]][row.emoji, default: 0] += 1
+            if row.user_id == myId { newMine[row.message_id] = row.emoji }
+        }
+        reactions = newReactions
+        myReactions = newMine
+    }
+
+    func toggleReaction(messageId: UUID, emoji: String) async {
+        guard let myId = myUserId else { return }
+
+        if let current = myReactions[messageId] {
+            // Remove existing reaction (optimistic)
+            myReactions.removeValue(forKey: messageId)
+            if var counts = reactions[messageId] {
+                counts[current, default: 1] -= 1
+                if counts[current, default: 0] <= 0 { counts.removeValue(forKey: current) }
+                if counts.isEmpty { reactions.removeValue(forKey: messageId) }
+                else { reactions[messageId] = counts }
+            }
+            _ = try? await client
+                .from("message_reactions")
+                .delete()
+                .eq("message_id", value: messageId.uuidString)
+                .eq("user_id", value: myId.uuidString)
+                .execute()
+
+            // If tapping same emoji → just remove. If different → set new one below.
+            if current == emoji { return }
+        }
+
+        // Add new reaction (optimistic)
+        myReactions[messageId] = emoji
+        reactions[messageId, default: [:]][emoji, default: 0] += 1
+
+        struct Insert: Encodable { let message_id: UUID; let user_id: UUID; let emoji: String }
+        _ = try? await client
+            .from("message_reactions")
+            .upsert(Insert(message_id: messageId, user_id: myId, emoji: emoji),
+                    onConflict: "message_id,user_id")
+            .execute()
+    }
+
+    private func startReactionListener(matchId: UUID) {
+        guard let ch = channel else { return }
+        let messageIds = Set(messages.map { $0.id.uuidString })
+
+        let insertStream = ch.postgresChange(
+            Realtime.InsertAction.self,
+            schema: "public",
+            table: "message_reactions"
+        )
+        let deleteStream = ch.postgresChange(
+            Realtime.DeleteAction.self,
+            schema: "public",
+            table: "message_reactions"
+        )
+
+        Task { [weak self] in
+            guard let self else { return }
+            for await ins in insertStream {
+                guard let row = try? ins.decodeRecord(as: ReactionRow.self, decoder: JSONDecoder()) else { continue }
+                guard messageIds.contains(row.message_id.uuidString) else { continue }
+                self.reactions[row.message_id, default: [:]][row.emoji, default: 0] += 1
+                if row.user_id == self.myUserId {
+                    self.myReactions[row.message_id] = row.emoji
+                }
+            }
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            for await del in deleteStream {
+                guard let row = try? del.decodeOldRecord(as: ReactionRow.self, decoder: JSONDecoder()) else { continue }
+                if var counts = self.reactions[row.message_id] {
+                    counts[row.emoji, default: 1] -= 1
+                    if counts[row.emoji, default: 0] <= 0 { counts.removeValue(forKey: row.emoji) }
+                    if counts.isEmpty { self.reactions.removeValue(forKey: row.message_id) }
+                    else { self.reactions[row.message_id] = counts }
+                }
+                if row.user_id == self.myUserId {
+                    self.myReactions.removeValue(forKey: row.message_id)
+                }
+            }
+        }
+    }
+
     private var oldestCursor: Date? = nil
     private let pageSize: Int = 60
 
     private static let decoder: JSONDecoder = {
         let d = JSONDecoder()
+        let f1 = Formatter.iso8601Fractional
+        let f2 = Formatter.iso8601
+        
         d.dateDecodingStrategy = .custom { decoder in
             let c = try decoder.singleValueContainer()
             let s = try c.decode(String.self)
-
-            let f1 = ISO8601DateFormatter()
-            f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            let f2 = ISO8601DateFormatter()
-            f2.formatOptions = [.withInternetDateTime]
 
             if let dt = f1.date(from: s) ?? f2.date(from: s) { return dt }
             throw DecodingError.dataCorruptedError(in: c, debugDescription: "Invalid ISO8601 date: \(s)")
@@ -281,8 +433,14 @@ final class ChatViewModel: ObservableObject {
         let ch = client.realtimeV2.channel(uniqueChannelName)
         channel = ch
 
-        let stream = ch.postgresChange(
+        let insertStream = ch.postgresChange(
             Realtime.InsertAction.self,
+            schema: "public",
+            table: "messages",
+            filter: .eq("match_id", value: matchId.uuidString)
+        )
+        let updateStream = ch.postgresChange(
+            Realtime.UpdateAction.self,
             schema: "public",
             table: "messages",
             filter: .eq("match_id", value: matchId.uuidString)
@@ -295,12 +453,33 @@ final class ChatViewModel: ObservableObject {
                 try await ch.subscribeWithError()
                 await self.upsertLastSeen(matchId: matchId)
                 self.startTypingListener(matchId: matchId)
+                self.startReactionListener(matchId: matchId)
             } catch {
                 return
             }
 
+            // UPDATE stream — detect when the other person reads our messages
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    for await update in updateStream {
+                        guard let row = try? update.decodeRecord(as: MessageRow.self, decoder: Self.decoder) else { continue }
+                        if let idx = self.messages.firstIndex(where: { $0.id == row.id }) {
+                            let cur = self.messages[idx]
+                            self.messages[idx] = Message(
+                                id: cur.id, senderId: cur.senderId, text: cur.text,
+                                createdAt: cur.createdAt, deletedAt: row.deleted_at,
+                                deletedSilent: row.deleted_silent ?? false,
+                                readAt: row.read_at ?? cur.readAt,
+                                status: cur.status
+                            )
+                        }
+                    }
+                }
+            }
+
             do {
-                for await insert in stream {
+                for await insert in insertStream {
                     let row = try insert.decodeRecord(as: MessageRow.self, decoder: Self.decoder)
 
                     let msg = Message(
@@ -308,6 +487,7 @@ final class ChatViewModel: ObservableObject {
                         senderId: row.sender_id,
                         text: row.text,
                         createdAt: row.created_at,
+                        readAt: row.read_at,
                         status: .sent
                     )
 
@@ -320,6 +500,20 @@ final class ChatViewModel: ObservableObject {
                         self.messages[idx] = msg
                     } else if !self.messages.contains(where: { $0.id == msg.id }) {
                         self.messages.append(msg)
+                        let isFromThem = msg.senderId != (self.myUserId ?? UUID())
+                        if isFromThem {
+                            // Mark their message as read immediately
+                            Task { [weak self] in await self?.markMessagesRead(matchId: matchId) }
+                            if AIService.shared.isEnabled,
+                               !self.isLoadingWingSuggestions,
+                               self.wingmanResponse == nil,
+                               !self.otherName.isEmpty {
+                                Task { [weak self] in
+                                    guard let self else { return }
+                                    await self.loadWingSuggestions(matchId: matchId, otherName: self.otherName)
+                                }
+                            }
+                        }
                     }
 
                     self.messages.sort { $0.createdAt < $1.createdAt }
@@ -359,7 +553,7 @@ final class ChatViewModel: ObservableObject {
         }
     }
 
-    func sendImage(matchId: UUID, senderId: UUID, imageData: Data) async {
+    func sendImage(matchId: UUID, senderId: UUID, imageData: Data, isOneTime: Bool = false) async {
         let compressed = compressImage(imageData) ?? imageData
 
         isUploadingImage = true
@@ -367,7 +561,7 @@ final class ChatViewModel: ObservableObject {
 
         let bucket = "message-photos"
         let path = "\(matchId.uuidString.lowercased())/\(UUID().uuidString.lowercased()).jpg"
-        let accessToken = SupabaseClientProvider.shared.client.auth.currentSession?.accessToken ?? ""
+        let accessToken = (try? await SupabaseClientProvider.shared.client.auth.session.accessToken) ?? ""
 
         do {
             let url = SupabaseClientProvider.shared.supabaseURL
@@ -386,11 +580,29 @@ final class ChatViewModel: ObservableObject {
                               userInfo: [NSLocalizedDescriptionKey: "Upload fehlgeschlagen (\(http.statusCode)). \(body)"])
             }
 
-            let publicUrl = try SupabaseClientProvider.shared.client.storage
-                .from(bucket).getPublicURL(path: path).absoluteString
-            await send(matchId: matchId, senderId: senderId, text: "[IMG]\(publicUrl)")
+            // store only the relative path; signed URLs will be fetched dynamically on read
+            let prefix = isOneTime ? "[IMG1T]" : "[IMG]"
+            await send(matchId: matchId, senderId: senderId, text: "\(prefix)\(path)")
         } catch {
             self.errorText = "Bild konnte nicht gesendet werden. \(AppError.userMessage(for: error))"
+        }
+    }
+
+    func markOneTimeViewed(messageId: UUID, imageUrl: String) async {
+        let newText = "[IMG1TV]\(imageUrl)"
+        if let idx = messages.firstIndex(where: { $0.id == messageId }) {
+            let old = messages[idx]
+            messages[idx] = Message(id: old.id, senderId: old.senderId, text: newText,
+                                    createdAt: old.createdAt, status: old.status)
+        }
+        do {
+            try await client
+                .from("messages")
+                .update(["text": newText])
+                .eq("id", value: messageId.uuidString)
+                .execute()
+        } catch {
+            // Non-critical; local state already reflects viewed
         }
     }
 
@@ -411,6 +623,7 @@ final class ChatViewModel: ObservableObject {
 
         let mid = currentMatchId
         let ch = channel
+        // Capture before nil so typing-off can still be sent
         channel = nil
         currentMatchId = nil
 
@@ -420,8 +633,13 @@ final class ChatViewModel: ObservableObject {
         typingTimeoutTask = nil
         otherIsTyping = false
 
-        if let mid {
-            await sendTypingOff(matchId: mid)
+        // Send typing=false using the captured channel before removal
+        if let mid, let ch {
+            try? await ch.broadcast(event: "typing", message: [
+                "user_id": myUserId?.uuidString ?? "",
+                "match_id": mid.uuidString,
+                "typing": "false"
+            ])
         }
 
         if let ch { await client.realtimeV2.removeChannel(ch) }
@@ -429,11 +647,15 @@ final class ChatViewModel: ObservableObject {
 
     // MARK: - Wingman AI
 
-    func loadWingSuggestions(matchId: UUID, otherName: String) async {
+    func loadWingSuggestions(matchId: UUID, otherName: String, draftText: String = "") async {
+        self.otherName = otherName
         guard !isLoadingWingSuggestions else { return }
         guard let myId = myUserId else { return }
+        // Silently skip if the user has opted out of AI
+        guard AIService.shared.isEnabled else { return }
         isLoadingWingSuggestions = true
         wingmanResponse = nil
+        wingmanError = nil
         defer { isLoadingWingSuggestions = false }
 
         // Derive other user ID
@@ -449,7 +671,7 @@ final class ChatViewModel: ObservableObject {
                 .value
             otherUserId = (match.user_low == myId) ? match.user_high : match.user_low
         } catch {
-            self.errorText = "Wingman konnte nicht gestartet werden. \(AppError.userMessage(for: error))"
+            // Silently skip — no need to alert the user if match lookup fails
             return
         }
 
@@ -460,10 +682,11 @@ final class ChatViewModel: ObservableObject {
             let display_name: String?
             let birthdate: String?
             let city: String?
+            let looking_for: String?
         }
         let profile: ProfileRow? = try? await client
             .from("profiles")
-            .select("bio,interests,display_name,birthdate,city")
+            .select("bio,interests,display_name,birthdate,city,looking_for")
             .eq("user_id", value: otherUserId.uuidString)
             .single()
             .execute()
@@ -473,8 +696,14 @@ final class ChatViewModel: ObservableObject {
             name: profile?.display_name ?? otherName,
             bio: profile?.bio,
             interests: profile?.interests ?? [],
-            city: profile?.city
+            city: profile?.city,
+            lookingFor: profile?.looking_for
         )
+        self.matchProfile = matchProfile
+
+        // Memory is loaded server-side in ai-router (has service role access to global docs).
+        // Do NOT duplicate here — ai-router already injects facts, notes, conversation state,
+        // and global knowledge base into every LLM call.
 
         // Build chat history (last 15 non-image messages)
         let chatHistory = messages.suffix(15)
@@ -486,16 +715,153 @@ final class ChatViewModel: ObservableObject {
                 conversationId: matchId.uuidString,
                 chatHistory: chatHistory,
                 matchProfile: matchProfile,
-                screenContext: "chat"
+                userDraft: draftText.isEmpty ? nil : draftText
             )
             self.wingmanResponse = response
             AnalyticsService.shared.track(.wingmanUsed, properties: ["match_id": matchId.uuidString])
         } catch {
-            self.errorText = "Wingman konnte keine Vorschläge laden. \(AppError.userMessage(for: error))"
+            let code = (error as NSError).code
+            if code == 429 {
+                self.wingmanError = "Tageslimit erreicht. Morgen wieder verfügbar."
+            } else if code == 401 {
+                self.wingmanError = "Sitzung abgelaufen – bitte neu anmelden."
+            } else {
+                print("[Wingman] error \(code): \(error.localizedDescription)")
+                self.wingmanError = "KI-Vorschlag fehlgeschlagen. Tippe zum erneuten Versuchen."
+            }
+        }
+    }
+
+    func deleteMessage(_ message: Message, silent: Bool) async {
+        struct DeleteUpdate: Encodable {
+            let deleted_at: String
+            let deleted_silent: Bool
+        }
+        _ = try? await client
+            .from("messages")
+            .update(DeleteUpdate(deleted_at: Formatter.iso8601.string(from: Date()), deleted_silent: silent))
+            .eq("id", value: message.id.uuidString)
+            .execute()
+
+        await MainActor.run {
+            if silent {
+                messages.removeAll { $0.id == message.id }
+            } else {
+                if let idx = messages.firstIndex(where: { $0.id == message.id }) {
+                    messages[idx] = Message(
+                        id: message.id, senderId: message.senderId, text: message.text,
+                        createdAt: message.createdAt, deletedAt: Date(), deletedSilent: false,
+                        status: message.status
+                    )
+                }
+            }
+        }
+    }
+
+    func recordVariantPicked(label: String) {
+        guard let userId = SupabaseClientProvider.shared.client.auth.currentSession?.user.id else { return }
+        Task {
+            struct StyleFact: Encodable {
+                let user_id: UUID
+                let category: String
+                let key: String
+                let value_json: String
+                let confidence: Double
+            }
+            _ = try? await SupabaseClientProvider.shared.client
+                .from("ai_user_memory_facts")
+                .upsert(
+                    StyleFact(
+                        user_id: userId,
+                        category: "preferences",
+                        key: "wingman_message_style",
+                        value_json: "\"\(label)\"",
+                        confidence: 0.9
+                    ),
+                    onConflict: "user_id,category,key"
+                )
+                .execute()
+        }
+    }
+
+    // MARK: - Date Detection
+
+    /// Scans the last 10 messages for date-planning language.
+    /// Requires both a meeting keyword AND a concrete time/day reference.
+    static func detectsDateIntent(in messages: [Message]) -> Bool {
+        let text = messages.suffix(10)
+            .map { $0.text.lowercased() }
+            .joined(separator: " ")
+
+        let meetingWords = ["treffen", "treff ", "café", "cafe", "restaurant",
+                            " bar ", "kino", "spazier", "abhol", "picknik",
+                            "vorbeikommen", "rüber kommen", "rüberkommen", "date "]
+        let timeWords    = ["morgen", "übermorgen", "heute abend", "heute nacht",
+                            "freitag", "samstag", "sonntag", "montag", "dienstag",
+                            "mittwoch", "donnerstag", "nächste woche", " uhr",
+                            ":00", ":30", " uhr "]
+
+        let hasMeeting = meetingWords.contains { text.contains($0) }
+        let hasTime    = timeWords.contains    { text.contains($0) }
+        return hasMeeting && hasTime
+    }
+
+    /// Called after messages are loaded/updated. Marks the match if a date is detected,
+    /// then sets `pendingDebrief = true` if enough time has passed (date likely happened).
+    func checkDateDetection(matchId: UUID) async {
+        guard Self.detectsDateIntent(in: messages) else { return }
+
+        struct MatchRow: Decodable { let date_detected_at: Date? }
+
+        // Fetch current date_detected_at
+        let row = try? await client
+            .from("matches")
+            .select("date_detected_at")
+            .eq("id", value: matchId.uuidString)
+            .single()
+            .execute()
+            .value as MatchRow
+
+        let existingDetectedAt = row?.date_detected_at
+
+        if existingDetectedAt == nil {
+            // First detection — write timestamp, show banner this session but NOT debrief yet
+            struct Patch: Encodable { let date_detected_at: String }
+            let iso = ISO8601DateFormatter()
+            _ = try? await client
+                .from("matches")
+                .update(Patch(date_detected_at: iso.string(from: Date())))
+                .eq("id", value: matchId.uuidString)
+                .execute()
+        } else if let detectedAt = existingDetectedAt,
+                  Date().timeIntervalSince(detectedAt) > 3 * 3600 {
+            // Date was detected in a previous session and ≥3 h have passed → debrief time
+            // Only show if no debrief exists yet for this match
+            let hasDebrief = (try? await client
+                .from("date_debriefs")
+                .select("id", head: true)
+                .eq("match_id", value: matchId.uuidString)
+                .execute()
+                .count) ?? 0 > 0
+            if !hasDebrief {
+                pendingDebrief = true
+            }
         }
     }
 
     // MARK: - Load / Send
+
+    /// Returns true for any error that signals normal Task cancellation.
+    /// Covers Swift CancellationError, URLError(.cancelled), and NSError bridge variants
+    /// that different Supabase SDK versions may throw.
+    private static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if Task.isCancelled { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return true }
+        return false
+    }
 
     func loadInitial(matchId: UUID) async {
         isLoading = true
@@ -505,15 +871,20 @@ final class ChatViewModel: ObservableObject {
         do {
             let rows: [MessageRow] = try await client
                 .from("messages")
-                .select("id,sender_id,text,created_at,match_id")
+                .select("id,sender_id,text,created_at,match_id,deleted_at,deleted_silent,read_at")
                 .eq("match_id", value: matchId.uuidString)
                 .order("created_at", ascending: false)
                 .limit(pageSize)
                 .execute()
                 .value
 
-            let mapped = rows.map {
-                Message(id: $0.id, senderId: $0.sender_id, text: $0.text, createdAt: $0.created_at, status: .sent)
+            let mapped = rows.compactMap { row -> Message? in
+                // Hide silent-deleted messages completely
+                if row.deleted_at != nil && (row.deleted_silent ?? false) { return nil }
+                return Message(id: row.id, senderId: row.sender_id, text: row.text,
+                               createdAt: row.created_at,
+                               deletedAt: row.deleted_at, deletedSilent: row.deleted_silent ?? false,
+                               readAt: row.read_at)
             }.sorted { $0.createdAt < $1.createdAt }
 
             self.messages = mapped
@@ -522,7 +893,12 @@ final class ChatViewModel: ObservableObject {
 
             await upsertLastSeen(matchId: matchId)
             await fetchOtherLastSeen(matchId: matchId)
+            await markMessagesRead(matchId: matchId)
+            await loadReactions(matchId: matchId)
+            await checkDateDetection(matchId: matchId)
         } catch {
+            // Cancellation is normal (task restarts on nav); silently ignore it.
+            if Self.isCancellation(error) { return }
             self.errorText = "Nachrichten konnten nicht geladen werden. \(AppError.userMessage(for: error))"
             self.messages = []
             self.hasMore = false
@@ -540,7 +916,7 @@ final class ChatViewModel: ObservableObject {
         do {
             let rows: [MessageRow] = try await client
                 .from("messages")
-                .select("id,sender_id,text,created_at,match_id")
+                .select("id,sender_id,text,created_at,match_id,deleted_at,deleted_silent,read_at")
                 .eq("match_id", value: matchId.uuidString)
                 .lt("created_at", value: cursor)
                 .order("created_at", ascending: false)
@@ -550,8 +926,12 @@ final class ChatViewModel: ObservableObject {
 
             if rows.isEmpty { hasMore = false; return }
 
-            let mapped = rows.map {
-                Message(id: $0.id, senderId: $0.sender_id, text: $0.text, createdAt: $0.created_at, status: .sent)
+            let mapped = rows.compactMap { row -> Message? in
+                if row.deleted_at != nil && (row.deleted_silent ?? false) { return nil }
+                return Message(id: row.id, senderId: row.sender_id, text: row.text,
+                               createdAt: row.created_at,
+                               deletedAt: row.deleted_at, deletedSilent: row.deleted_silent ?? false,
+                               readAt: row.read_at)
             }.sorted { $0.createdAt < $1.createdAt }
 
             let existing = Set(messages.map { $0.id })
@@ -561,7 +941,7 @@ final class ChatViewModel: ObservableObject {
             self.oldestCursor = self.messages.first?.createdAt
             self.hasMore = rows.count >= pageSize
         } catch {
-            if Task.isCancelled || (error is CancellationError) { return }
+            if Self.isCancellation(error) { return }
             self.errorText = AppError.userMessage(for: error)
         }
     }
@@ -614,6 +994,13 @@ final class ChatViewModel: ObservableObject {
         errorText = nil
 
         if myUserId == nil { myUserId = senderId }
+
+        // Track first message sent
+        let isFirstMessage = messages.filter { $0.senderId == senderId }.isEmpty
+        if isFirstMessage {
+            AnalyticsService.shared.track(.firstMessageSent, properties: ["match_id": matchId.uuidString])
+        }
+        AnalyticsService.shared.track(.messageSent, properties: ["match_id": matchId.uuidString])
 
         let tempId = UUID()
         let now = Date()

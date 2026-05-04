@@ -45,7 +45,7 @@ struct DailyRewardView: View {
                     VStack(spacing: boxState == .revealed ? 12 : 28) {
                         streakBadge
                             .scaleEffect(streakBadgeScale)
-                            .padding(.top, 12)
+                            .padding(.top, 28)
 
                         if boxState != .revealed {
                             ZStack {
@@ -95,7 +95,7 @@ struct DailyRewardView: View {
                             }
 
                             if reward.isJackpot {
-                                Text("🎉 Jackpot! 7-Tage-Streak!")
+                                Text(reward.isMegaJackpot ? "🏆 Mega-Jackpot! 30-Tage-Streak!" : "🎉 Jackpot! \(reward.day)-Tage-Streak!")
                                     .font(.system(.caption, design: .rounded).weight(.bold))
                                     .foregroundStyle(Theme.brand)
                                     .padding(.horizontal, 16)
@@ -116,7 +116,8 @@ struct DailyRewardView: View {
                     .frame(maxWidth: .infinity)
                     .frame(minHeight: geo.size.height, alignment: .top)
                     .padding(.horizontal, 24)
-                    .padding(.bottom, 24)
+                    .padding(.bottom, 32)
+                    .safeAreaPadding(.bottom)
                 }
                 .scrollBounceBehavior(.basedOnSize)
             }
@@ -199,46 +200,75 @@ struct DailyRewardView: View {
         .shadow(color: color.opacity(0.15), radius: 20, y: 10)
     }
 
-    // MARK: - Week Strip
+    // MARK: - 30-Day Streak Grid
 
     private var weekStrip: some View {
-        HStack(spacing: 8) {
-            ForEach(1...7, id: \.self) { day in
-                let streakMod = boxState == .revealed
-                    ? rewardService.currentStreak % 7
-                    : rewardService.currentStreak % 7
-                let completed = day <= streakMod
-                let current = day == streakMod + 1 && boxState != .revealed
+        let streak = rewardService.currentStreak
+        let activeDayIndex = boxState == .revealed ? streak : streak  // days 1..streak are done
 
-                VStack(spacing: 3) {
-                    ZStack {
-                        Circle()
-                            .fill(completed ? Theme.brand : (current ? Theme.brand.opacity(0.3) : Color(.systemGray5)))
-                            .frame(width: 28, height: 28)
-                        if day == 7 {
-                            Text("🎁").font(.system(size: 11))
-                        } else {
-                            Image(systemName: completed ? "checkmark" : "\(day).circle.fill")
-                                .font(.system(size: completed ? 11 : 9, weight: .bold))
-                                .foregroundStyle(completed ? .white : Color(.systemGray3))
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 6)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Streak — 30 Tage")
+                .font(.system(.caption, design: .rounded).weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            LazyVGrid(columns: columns, spacing: 6) {
+                ForEach(1...30, id: \.self) { day in
+                    let completed = day <= activeDayIndex
+                    let current   = day == activeDayIndex + 1 && boxState != .revealed
+                    let isSpecial = day == 7 || day == 14 || day == 21 || day == 30
+
+                    VStack(spacing: 2) {
+                        ZStack {
+                            Circle()
+                                .fill(
+                                    completed ? Theme.brand :
+                                    current   ? Theme.brand.opacity(0.25) :
+                                                Color(.systemGray5)
+                                )
+                                .frame(width: 30, height: 30)
+                                .overlay(
+                                    Circle().stroke(
+                                        current ? Theme.brand : Color.clear,
+                                        lineWidth: 1.5
+                                    )
+                                )
+
+                            if isSpecial && !completed {
+                                Text(day == 30 ? "🏆" : "🎁")
+                                    .font(.system(size: 12))
+                            } else if completed {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.white)
+                            } else {
+                                Text("\(day)")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(Color(.systemGray3))
+                            }
                         }
+
+                        Text("T\(day)")
+                            .font(.system(size: 7, weight: .medium))
+                            .foregroundStyle(current ? Theme.brand : .secondary)
                     }
-                    Text("T\(day)")
-                        .font(.system(size: 8, weight: .semibold))
-                        .foregroundStyle(current ? Theme.brand : .secondary)
                 }
             }
         }
         .padding(.vertical, 14)
-        .padding(.horizontal, 20)
+        .padding(.horizontal, 16)
         .background(
-            ZStack {
-                Capsule().fill(Color(.systemBackground).opacity(0.4))
-                Capsule().fill(.ultraThinMaterial)
-            }
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(Color(.systemBackground).opacity(0.4))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .fill(.ultraThinMaterial)
+                )
         )
         .overlay(
-            Capsule().stroke(Color.gray.opacity(0.15), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(Color.gray.opacity(0.15), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.05), radius: 10, y: 4)
     }
@@ -302,18 +332,20 @@ struct DailyRewardView: View {
 
         // 4. Claim & reveal items
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-            let reward = rewardService.claim()
-            claimedReward = reward
-            boxState = .revealed
+            Task { @MainActor in
+                let reward = await rewardService.claim()
+                claimedReward = reward
+                boxState = .revealed
 
-            withAnimation(.easeOut(duration: 0.2)) { burstOpacity = 1 }
-            withAnimation(.easeInOut(duration: 1.5).delay(0.5)) { burstOpacity = 0 }
+                withAnimation(.easeOut(duration: 0.2)) { burstOpacity = 1 }
+                withAnimation(.easeInOut(duration: 1.5).delay(0.5)) { burstOpacity = 0 }
 
-            withAnimation(.spring(response: 0.5, dampingFraction: 0.6)) {
-                item1Offset = 0; item1Opacity = 1
-            }
-            withAnimation(.spring(response: 0.5, dampingFraction: 0.6).delay(0.12)) {
-                item2Offset = 0; item2Opacity = 1
+                withAnimation(.spring(response: 0.5, dampingFraction: 0.6)) {
+                    item1Offset = 0; item1Opacity = 1
+                }
+                withAnimation(.spring(response: 0.5, dampingFraction: 0.6).delay(0.12)) {
+                    item2Offset = 0; item2Opacity = 1
+                }
             }
         }
     }

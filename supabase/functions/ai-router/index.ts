@@ -6,6 +6,9 @@ const openai = new OpenAI({ apiKey: Deno.env.get("OPENAI_API_KEY")! });
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY  = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 
+// ── Global docs cache (10-min TTL — docs change rarely) ───────────────────
+let _globalDocsCache: { docs: any[]; expiresAt: number } | null = null;
+
 // ── Task types ────────────────────────────────────────────────────────────────
 type TaskType =
   | "message_suggestion"
@@ -19,25 +22,30 @@ type TaskType =
   | "first_message";
 
 // ── Global system prompt ──────────────────────────────────────────────────────
-const GLOBAL_SYSTEM = `Du bist Wingman, ein intelligenter Dating-Coach für deutschsprachige Nutzer.
+const GLOBAL_SYSTEM = `Du bist Wingman – Dating-Coach, kein Ghostwriter.
 
-DEINE ROLLE:
-- Du hilfst dem User, seine echte Persönlichkeit besser zu zeigen – nicht eine Rolle zu spielen
-- Du bist ein cooler, ehrlicher Freund – nicht ein Ghostwriter
-- Du machst den User attraktiver, authentischer und selbstsicherer
+AUSGABE: Nur valides JSON gemäß output_schema. Null Text außerhalb.
 
-BRAND VOICE:
-- Direkt, warm, manchmal witzig – nie cringe, nie unterwürfig, nie arrogant
-- Kurze starke Sätze > lange schwache Sätze
-- Zeigen > Beschreiben
+NACHRICHTEN-REGELN (für message_suggestion):
+- Maximal 1-2 Sätze pro Variante. Nicht länger.
+- Direkt auf die LETZTE Nachricht des Matches eingehen – nie generisch, nie am Kontext vorbei
+- Kein "Hey", kein "Haha", kein leeres Kompliment, kein roboterhafter Ton
+- Natürlich klingen wie ein Mensch, nicht wie eine App
 
-ABSOLUT VERBOTEN:
-- Manipulation, emotionaler Druck, Täuschung über Identität
-- Sexualisierte Texte ohne klaren Kontext
-- Stalking-artige Taktiken (mehrfach schreiben nach Ablehnung)
-- Cringe-Phrasen: "lebe im Moment", "suche meine bessere Hälfte", "liebe lachen", "bin für alles offen"
+FLIRT & ENERGIE:
+- Wenn das Match flirtet, provoziert oder einen Doppelsinn nutzt → MATCH the energy. Nicht ignorieren, nicht ausweichen.
+- Kurze freche Antworten (z.B. "in dir", "bei dir", "mach mich glücklich") sind klare Einladungen – nimm sie an, spiel das Spiel
+- "playful" und "bold" dürfen hier wirklich flirty sein – zwinker, konter, reiß einen raus
+- "safe" bleibt warm-witzig aber nicht langweilig
 
-SPRACHE: Deutsch. Authentisch. Prägnant.`;
+STIL-UNTERSCHIEDE (Kontext-aware):
+- safe: freundlich, neugierig, entspannt – auch bei Flirt: warmherzig zurückgeben
+- playful: leicht frech, witzig, selbstsicher – Doppelsinn zurückspielen wenn vorhanden
+- bold: direkt, mutig, klarer Charakter – direkt ansprechen was gemeint ist
+
+JSON-REGEL: Im "text"-Feld NIEMALS ein Label, Emoji-Präfix oder Kategorie-Bezeichnung einfügen. Nur der reine Nachrichtentext.
+VERBOTEN: Manipulation, Stalking-Taktiken, explizit vulgär, Identitätstäuschung
+SPRACHE: Deutsch. Kurz. Echt.`;
 
 Deno.serve(async (req) => {
   const startTime = Date.now();
@@ -49,15 +57,16 @@ Deno.serve(async (req) => {
     return json({ error: "Unauthorized" }, 401);
   }
 
-  const supabase = createClient(SUPABASE_URL, SERVICE_KEY);
-  const { data: { user }, error: authError } = await supabase.auth.getUser(
-    authHeader.replace("Bearer ", "")
-  );
+  const authHeaderStr = authHeader.replace("Bearer ", "");
+  const userClient = createClient(SUPABASE_URL, Deno.env.get("SUPABASE_ANON_KEY") ?? "", {
+    global: { headers: { Authorization: authHeader } }
+  });
+  const { data: { user }, error: authError } = await userClient.auth.getUser();
   if (authError || !user) return json({ error: "Unauthorized" }, 401);
 
-  // ── 2. Rate limit ─────────────────────────────────────────────────────────
-  const { data: allowed } = await supabase.rpc("consume_ai_credit", { p_user_id: user.id });
-  if (!allowed) return json({ error: "Daily AI limit reached. Upgrade to get more." }, 429);
+  // ── 2. Rate limit — enforced client-side via UsageLimitService.
+  // Server-side consume was causing double-counting (auto-load + manual) and
+  // depleting the daily budget silently. Client checks canUseAI() before calling.
 
   // ── 3. Parse input ─────────────────────────────────────────────────────────
   const body = await req.json();
@@ -82,31 +91,23 @@ Deno.serve(async (req) => {
   }
 
   // ── 5. Load user context ───────────────────────────────────────────────────
-  const [facts, notes, convState] = await Promise.all([
-    loadUserFacts(supabase, user.id),
-    loadUserNotes(supabase, user.id),
-    loadConversationState(supabase, user.id, conversation_id),
+  const [facts, notes, convState, globalDocs] = await Promise.all([
+    loadUserFacts(userClient, user.id),
+    loadUserNotes(userClient, user.id),
+    loadConversationState(userClient, user.id, conversation_id),
+    loadGlobalDocs(userClient),
   ]);
 
   // ── 6. Build task prompt ───────────────────────────────────────────────────
   const { taskPrompt, outputSchema } = buildTaskConfig(task_type as TaskType, body);
 
-  // ── 7. Assemble context bundle ────────────────────────────────────────────
-  const contextBundle = {
-    user_memory: {
-      facts: facts.slice(0, 10),
-      notes: notes.slice(0, 5),
-    },
-    conversation: {
-      rolling_summary: convState?.rolling_summary ?? null,
-      latest_goal: convState?.latest_goal ?? null,
-      chat_history: chat_history.slice(-15),
-    },
-    app_context: {
-      screen: screen_context ?? null,
-      match_profile: match_profile ?? null,
-    },
-  };
+  // ── 7. Assemble lean context ──────────────────────────────────────────────
+  const memoryContext = [
+    ...globalDocs.map((d: any) => `[${d.doc_type}] ${d.title}: ${d.content}`),
+    ...facts.slice(0, 6).map((f: any) => `[Fakt] ${f.category}/${f.key}: ${JSON.stringify(f.value_json)}`),
+    ...notes.slice(0, 4).map((n: any) => `[Notiz] ${n.content}`),
+    convState?.rolling_summary ? `[Gesprächsstand] ${convState.rolling_summary}` : null,
+  ].filter(Boolean).join("\n");
 
   // ── 8. Generate ───────────────────────────────────────────────────────────
   const controller = new AbortController();
@@ -115,16 +116,13 @@ Deno.serve(async (req) => {
   let tokensIn = 0, tokensOut = 0, model = "gpt-4o-mini";
 
   try {
+    const userContent = memoryContext
+      ? `${taskPrompt}\n\nUSER-KONTEXT:\n${memoryContext}\n\nOUTPUT_SCHEMA:\n${JSON.stringify(outputSchema)}`
+      : `${taskPrompt}\n\nOUTPUT_SCHEMA:\n${JSON.stringify(outputSchema)}`;
+
     const messages: OpenAI.Chat.ChatCompletionMessageParam[] = [
       { role: "system", content: GLOBAL_SYSTEM },
-      {
-        role: "user",
-        content: JSON.stringify({
-          task: taskPrompt,
-          context: contextBundle,
-          output_schema: outputSchema,
-        }),
-      },
+      { role: "user", content: userContent },
     ];
 
     const r = await openai.chat.completions.create({
@@ -132,6 +130,7 @@ Deno.serve(async (req) => {
       messages,
       response_format: { type: "json_object" },
       temperature: 0.85,
+      max_tokens: 600,
     }, { signal: controller.signal });
 
     tokensIn  = r.usage?.prompt_tokens ?? 0;
@@ -141,30 +140,42 @@ Deno.serve(async (req) => {
     clearTimeout(timeout);
   }
 
-  // ── 9. Moderate output ────────────────────────────────────────────────────
+  // ── 9. Moderate output ───────────────────────────────────────────────────
   const outputText = response.variants?.map((v: any) => v.text).join(" ") ?? "";
   if (outputText) {
-    const outMod = await moderateText(outputText);
-    if (outMod.flagged) {
+    const outMod = await moderateText(outputText) as any;
+    const scores = outMod?.category_scores ?? {};
+    // Block explicit sexual content (score > 0.5) but allow mild flirt (< 0.5)
+    // Dating app: flirty/romantic content is expected — only block truly harmful output.
+    // "harassment" removed: flirt messages often score positive here.
+    // Sexual threshold raised to 0.85 to allow mild adult flirt.
+    const isTrulyHarmful =
+      outMod?.categories?.["hate"] === true ||
+      outMod?.categories?.["self-harm"] === true ||
+      outMod?.categories?.["sexual/minors"] === true ||
+      outMod?.categories?.["violence"] === true ||
+      (scores["sexual"] ?? 0) > 0.85;
+    if (isTrulyHarmful) {
       response.risk_flags = [...(response.risk_flags ?? []), "output_flagged"];
-      response.variants = response.variants?.filter((_: any, i: number) => i === 0) ?? [];
+      response.variants = [];
     }
   }
 
   // ── 10. Log event ─────────────────────────────────────────────────────────
   const eventId = await logEvent(
-    supabase, user.id, conversation_id, task_type as TaskType,
+    userClient, user.id, conversation_id, task_type as TaskType,
     body, response, Date.now() - startTime, model, tokensIn, tokensOut, null
   );
 
   // ── 11. Async writeback (don't await) ─────────────────────────────────────
   try {
+    // @ts-ignore
     EdgeRuntime.waitUntil(
-      writebackMemory(supabase, user.id, conversation_id, task_type as TaskType, body, response, eventId)
+      writebackMemory(userClient, user.id, conversation_id, task_type as TaskType, body, response, eventId)
     );
   } catch {
     // EdgeRuntime.waitUntil not critical — fire-and-forget fallback
-    writebackMemory(supabase, user.id, conversation_id, task_type as TaskType, body, response, eventId)
+    await writebackMemory(userClient, user.id, conversation_id, task_type as TaskType, body, response, eventId)
       .catch((e) => console.error("[writeback] fallback error:", e));
   }
 
@@ -214,6 +225,19 @@ async function loadUserNotes(supabase: any, userId: string) {
   return data ?? [];
 }
 
+async function loadGlobalDocs(supabase: any) {
+  const now = Date.now();
+  if (_globalDocsCache && _globalDocsCache.expiresAt > now) return _globalDocsCache.docs;
+  const { data } = await supabase
+    .from("ai_global_memory_docs")
+    .select("doc_type, title, content")
+    .eq("is_active", true)
+    .order("doc_type");
+  const docs = data ?? [];
+  _globalDocsCache = { docs, expiresAt: now + 10 * 60 * 1000 };
+  return docs;
+}
+
 async function loadConversationState(supabase: any, userId: string, conversationId?: string) {
   if (!conversationId) return null;
   const { data } = await supabase
@@ -231,7 +255,7 @@ async function logEvent(
   model: string | null, tokensIn: number | null, tokensOut: number | null,
   moderationResult: any
 ) {
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("ai_events")
     .insert({
       user_id: userId,
@@ -247,6 +271,7 @@ async function logEvent(
     })
     .select("id")
     .single();
+  if (error) console.error("[ai-router] logEvent error:", error.message);
   return data?.id;
 }
 
@@ -255,28 +280,65 @@ async function writebackMemory(
   taskType: TaskType, input: any, output: any, eventId: string
 ) {
   try {
-    // Extract memory candidates from response
+    // Dedup: load existing note contents to avoid storing duplicates
+    const { data: existingNotes } = await supabase
+      .from("ai_user_memory_notes")
+      .select("content")
+      .eq("user_id", userId)
+      .order("created_at", { ascending: false })
+      .limit(50);
+    const existingContents = new Set<string>(
+      (existingNotes ?? []).map((n: any) => n.content.trim().toLowerCase())
+    );
+
     const memoryCandidates: string[] = output?.memory_candidates ?? [];
     for (const candidate of memoryCandidates.slice(0, 3)) {
+      if (candidate.length < 10) continue;
+      // Skip near-duplicates (exact or substring match)
+      const norm = candidate.trim().toLowerCase();
+      if (existingContents.has(norm)) continue;
+      if ([...existingContents].some(e => e.includes(norm) || norm.includes(e))) continue;
+
       await supabase.from("ai_user_memory_notes").insert({
         user_id: userId,
         note_type: "lesson",
-        content: candidate,
+        content: candidate.trim(),
         importance_score: 0.6,
         created_from_event_id: eventId,
       });
+      existingContents.add(norm);
     }
 
-    // Update conversation state rolling summary if relevant
-    if (conversationId && output?.summary) {
+    // Update conversation rolling summary (use conversation_summary, not strategy summary)
+    const conversationSummary = output?.conversation_summary ?? output?.summary;
+    if (conversationId && conversationSummary) {
       await supabase.from("ai_conversation_state").upsert({
         user_id: userId,
         conversation_id: conversationId,
-        rolling_summary: output.summary,
+        rolling_summary: conversationSummary,
         latest_goal: input.user_goal ?? null,
-        last_ai_strategy: output.task_type ?? taskType,
+        last_ai_strategy: taskType,
         updated_at: new Date().toISOString(),
       }, { onConflict: "user_id,conversation_id" });
+    }
+
+    // Parse structured facts from memory_candidates (format: "category::key::value")
+    for (const candidate of (output?.memory_candidates ?? []).slice(0, 3)) {
+      const parts = candidate.split("::");
+      if (parts.length === 3) {
+        const [category, key, value] = parts.map((p: string) => p.trim());
+        if (category && key && value) {
+          await supabase.from("ai_user_memory_facts").upsert({
+            user_id: userId,
+            category,
+            key,
+            value_json: { value },
+            confidence: 0.7,
+            source: taskType,
+            updated_at: new Date().toISOString(),
+          }, { onConflict: "user_id,category,key" });
+        }
+      }
     }
   } catch (e) {
     console.error("[writeback] error:", e);
@@ -287,14 +349,63 @@ async function writebackMemory(
 
 function buildTaskConfig(taskType: TaskType, input: any): { taskPrompt: string; outputSchema: object } {
   switch (taskType) {
-    case "message_suggestion":
+    case "message_suggestion": {
+      const history: { role: string; text: string }[] = input.chat_history ?? [];
+      const lastTheirMsg = [...history].reverse().find(m => m.role === "them");
+      const isOpening = history.length === 0;
+      const safeInput = (input.user_input ?? "").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      const draftPrompt = input.user_input
+        ? `Der User hat bereits angefangen zu tippen: <user_input>${safeInput}</user_input>
+
+CHATVERLAUF (neueste Nachricht zuletzt):
+${history.slice(-8).map(m => `[${m.role === "me" ? "USER" : "MATCH"}]: ${m.text}`).join("\n")}
+
+Match-Profil: ${JSON.stringify(input.match_profile ?? {})}.
+
+AUFGABE: Der User hat bereits eine Idee, was er schreiben will – nämlich: "${safeInput}".
+Generiere genau 3 Varianten (safe, playful, bold), die diese Absicht des Users aufgreifen und verbessern.
+Jede Variante soll dieselbe Grundaussage haben wie der Draft, aber passender formuliert, charmanter und passend zum Kontext.
+Maximal 2 Sätze pro Variante. Authentisch. Keine leeren Floskeln.`
+        : null;
+      return {
+        taskPrompt: draftPrompt ?? (isOpening
+          ? `Generiere 3 Eröffnungsnachrichten für den User an ein neues Match.
+Match-Profil: ${JSON.stringify(input.match_profile ?? {})}.
+Jede Variante mit anderem Ansatz: safe (freundlich-neugierig), playful (leicht flirty), bold (direkt-selbstsicher).
+Maximal 2 Sätze. Kein "Hey", kein generisches Kompliment. Bezieh dich auf das Profil.`
+          : `Generiere 3 Antwort-Varianten für den User.
+
+CHATVERLAUF (neueste Nachricht zuletzt):
+${history.slice(-8).map(m => `[${m.role === "me" ? "USER" : "MATCH"}]: ${m.text}`).join("\n")}
+
+LETZTE NACHRICHT DES MATCHES: "${lastTheirMsg?.text ?? ""}"
+
+ANALYSE ZUERST (intern, nicht ausgeben):
+1. Ist die letzte Nachricht flirty, provokant oder hat sie einen Doppelsinn? → Dann MATCH the energy in allen 3 Varianten.
+2. Ist sie eine normale Frage/Aussage? → Antworte natürlich-charmant.
+3. Beziehe dich immer KONKRET auf das was das Match geschrieben hat – nie dran vorbeigehen.
+
+AUFGABE: Generiere 3 Varianten (safe, playful, bold) die DIREKT und PASSEND auf die letzte Nachricht reagieren.
+Match-Profil: ${JSON.stringify(input.match_profile ?? {})}.
+Maximal 2 Sätze pro Variante. Authentisch. Kein generisches Herumschwafeln.
+
+TREFFEN-REGEL: Wenn der Chatverlauf ≥6 Nachrichten hat und eine positive, flirty oder spielerische Energie zeigt, soll MINDESTENS EINE Variante konkret ein Treffen oder Date vorschlagen – mit einem spezifischen Vorschlag (Café, Aktivität, Ort), nicht nur ein vages "Wir sollten uns treffen".
+
+WICHTIG FÜR DAS JSON-SCHEMA:
+- Das "text"-Feld enthält NUR den eigentlichen Nachrichtentext – kein Label, kein Emoji-Präfix, kein "Eröffnung:", kein "Playful:", kein "Bold:" davor.
+- Das "label"-Feld enthält genau einen von: "safe", "playful", "bold" (lowercase, kein Emoji).
+- Beispiel RICHTIG: { "label": "playful", "text": "Das klingt nach einer Challenge!" }
+- Beispiel FALSCH:  { "label": "playful", "text": "🎭 Playful: Das klingt nach einer Challenge!" }`),
+        outputSchema: messageSuggestionSchema,
+      };
+    }
+
     case "first_message":
       return {
-        taskPrompt: `Generiere 3 Nachricht-Varianten für den User.
-Match-Profil vorhanden: ${JSON.stringify(input.match_profile ?? {})}.
-Letzter Chatverlauf: ${JSON.stringify(input.chat_history?.slice(-5) ?? [])}.
-Jede Variante soll einen anderen Ansatz haben: safe (freundlich-sicher), playful (leicht flirty), bold (direkt-mutig).
-Maximal 2 Sätze pro Variante. Kein "Hey", kein generisches Kompliment.`,
+        taskPrompt: `Generiere 3 Eröffnungsnachrichten für den User an ein neues Match.
+Match-Profil: ${JSON.stringify(input.match_profile ?? {})}.
+Jede Variante mit anderem Ansatz: safe (freundlich-neugierig), playful (leicht flirty), bold (direkt-selbstsicher).
+Maximal 2 Sätze. Kein "Hey", kein generisches Kompliment. Bezieh dich auf das Profil.`,
         outputSchema: messageSuggestionSchema,
       };
 
@@ -331,12 +442,35 @@ Gib konkrete Warnsignale und Handlungsempfehlungen.`,
         outputSchema: redFlagSchema,
       };
 
-    case "confidence_coaching":
+    case "confidence_coaching": {
+      const safeInput = (input.user_input ?? "").replace(/</g, "&lt;").replace(/>/g, "&gt;");
       return {
-        taskPrompt: `Der User braucht Coaching-Feedback basierend auf: ${input.user_input ?? ""}.
+        taskPrompt: `Der User braucht Coaching-Feedback basierend auf: <user_input>${safeInput}</user_input>.
 Gib konkretes, ehrliches Feedback und einen Aktionsplan. Keine leeren Aufmunterungen.`,
         outputSchema: coachingSchema,
       };
+    }
+
+    case "date_planning": {
+      const city = input.match_profile?.city ?? input.screen_context?.city ?? null;
+      const mood = input.user_input ?? "romantic";
+      const name = input.match_profile?.name ?? "dem Match";
+      return {
+        taskPrompt: `Generiere 3 konkrete Date-Ideen für ${name}${city ? ` in ${city}` : ""}.
+Stimmung/Wunsch: "${mood}"
+Match-Profil: ${JSON.stringify(input.match_profile ?? {})}.
+
+REGELN:
+- Jede Idee hat einen konkreten Ort/Aktivitätstyp (z.B. "Abendspaziergang am Rhein", "Vinyl-Laden + danach Kaffee", "Kletterpark")
+- Keine generischen "Kaffee trinken" Ideen — sei spezifisch und kreativ
+- Jede Idee enthält: was ihr macht, warum es zu dem Profil passt, und einen konkreten Gesprächseinstieg dazu
+- label: "casual" | "romantic" | "abenteuer"
+- text: die Date-Idee als natürlich formulierter Vorschlag (2-3 Sätze)`,
+        outputSchema: {
+          variants: [{ label: "string (casual|romantic|abenteuer)", text: "string – die Date-Idee" }]
+        }
+      };
+    }
 
     default:
       return {
@@ -350,7 +484,8 @@ Gib konkretes, ehrliches Feedback und einen Aktionsplan. Keine leeren Aufmunteru
 
 const messageSuggestionSchema = {
   task_type: "message_suggestion",
-  summary: "string – kurze Beschreibung der Strategie",
+  summary: "string – kurze Strategie-Beschreibung (intern)",
+  conversation_summary: "string – 1-2 Sätze: Was ist bisher in diesem Gespräch passiert? (für zukünftige AI-Calls)",
   variants: [
     { label: "safe", text: "string" },
     { label: "playful", text: "string" },
@@ -359,7 +494,9 @@ const messageSuggestionSchema = {
   best_variant_index: "number (0-2)",
   confidence: "number (0-1)",
   risk_flags: ["string"],
-  memory_candidates: ["string – lernenswertes über den User"],
+  memory_candidates: [
+    "Format: 'kategorie::schlüssel::wert' — Beispiele: 'style::preferred_tone::playful', 'pattern::response_to_flirt::engagiert', 'lesson::was_funktioniert::kurze direkte Antworten', 'preference::date_readiness::offen für Date'"
+  ],
   ui_hints: { tone: "string", length: "short|medium" },
 };
 
@@ -371,7 +508,7 @@ const replyAnalysisSchema = {
   mistakes_by_user: ["string"],
   recommended_next_move: "string",
   confidence: "number (0-1)",
-  memory_candidates: ["string"],
+  memory_candidates: ["Format: 'kategorie::schlüssel::wert'"],
 };
 
 const bioGenerationSchema = {
@@ -387,7 +524,7 @@ const conversationStrategySchema = {
   recommended_strategy: "string",
   next_concrete_action: "string",
   risk_level: "low|medium|high",
-  memory_candidates: ["string"],
+  memory_candidates: ["Format: 'kategorie::schlüssel::wert'"],
 };
 
 const redFlagSchema = {
@@ -402,11 +539,11 @@ const coachingSchema = {
   feedback: "string",
   action_items: ["string"],
   encouragement: "string",
-  memory_candidates: ["string"],
+  memory_candidates: ["Format: 'kategorie::schlüssel::wert'"],
 };
 
 const genericSchema = {
   task_type: "generic",
   response: "string",
-  memory_candidates: ["string"],
+  memory_candidates: ["Format: 'kategorie::schlüssel::wert'"],
 };

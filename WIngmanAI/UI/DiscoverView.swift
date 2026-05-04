@@ -316,7 +316,7 @@ struct DiscoverView: View {
                 onUpgrade: { showSubscription = true }
             )
         } else if vm.currentProfile != nil {
-            let stack = Array(vm.profiles.prefix(3))
+            let stack = Array(vm.profiles.prefix(2))
             GeometryReader { geo in
             let cardH = max(500, geo.size.height - 84)
 
@@ -324,12 +324,14 @@ struct DiscoverView: View {
                 ZStack {
                     ForEach(Array(stack.enumerated()).reversed(), id: \.element.id) { idx, prof in
                         let isTop = (idx == 0)
-                        let depth = min(idx, 2)
+                        let depth = min(idx, 1)
                         let baseY = CGFloat(depth) * 10
                         let baseScale = 1.0 - (CGFloat(depth) * 0.03)
 
-                        let lift = (idx == 1) ? (swipeProgress * 10) : (idx == 2 ? (swipeProgress * 6) : 0)
-                        let scaleBoost = (idx == 1) ? (swipeProgress * 0.02) : (idx == 2 ? (swipeProgress * 0.01) : 0)
+                        let isDragging = abs(cardOffset.width) > 0 && !vm.isSwiping
+                        let dragProgress: CGFloat = isDragging ? swipeProgress : 0
+                        let lift = (idx == 1) ? (dragProgress * 10) : 0
+                        let scaleBoost = (idx == 1) ? (dragProgress * 0.02) : 0
 
                         let y = baseY - lift
                         let scale = baseScale + scaleBoost
@@ -390,7 +392,7 @@ struct DiscoverView: View {
                         }
                         .scaleEffect(scale)
                         .offset(y: y)
-                        .opacity(isTop ? 1.0 : (0.90 + Double(swipeProgress) * 0.06))
+                        .opacity(isTop ? 1.0 : (0.90 + Double(dragProgress) * 0.06))
                     }
                 }
                 .frame(height: cardH + 14) // compact stack peek keeps more room for the photo
@@ -669,9 +671,9 @@ struct DiscoverView: View {
         }
     }
 
-    private func swipe(isLike: Bool) async {
+    private func swipe(isLike: Bool, isSuperLike: Bool = false) async {
         guard let myId = auth.session?.user.id else { return }
-        await vm.swipe(myUserId: myId, isLike: isLike)
+        await vm.swipe(myUserId: myId, isLike: isLike, isSuperLike: isSuperLike)
     }
 
     private func hapticImpact(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {

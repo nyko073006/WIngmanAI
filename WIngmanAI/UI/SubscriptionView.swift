@@ -67,6 +67,7 @@ struct SubscriptionView: View {
                     ?? service.premiumProducts.first
                 eliteProduct = service.eliteProducts.first { $0.id.contains("monatlich") }
                     ?? service.eliteProducts.first
+                AnalyticsService.shared.track(.paywallViewed)
             }
         }
     }
@@ -255,7 +256,10 @@ struct SubscriptionView: View {
     private func purchase(_ product: Product) async {
         do {
             try await service.purchase(product)
-            if service.isPremium { dismiss() }
+            if service.isPremium {
+                AnalyticsService.shared.track(.purchaseSuccess, properties: ["product_id": product.id])
+                dismiss()
+            }
         } catch {
             errorMessage = localizedStoreKitError(error)
             showError = true
